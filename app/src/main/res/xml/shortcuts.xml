@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut
+    android:shortcutId="quick_send"
+    android:enabled="true"
+    android:shortcutShortLabel="@string/app_name"
+    android:shortcutLongLabel="@string/app_name">
+    <intent
+      android:action="android.intent.action.SEND"
+      android:targetPackage="space.orkestrate.android"
+      android:targetClass="space.orkestrate.android.QuickSendActivity" />
+  </shortcut>
+  <share-target android:targetClass="space.orkestrate.android.QuickSendActivity">
+    <data android:mimeType="text/plain" />
+    <category android:name="space.orkestrate.android.category.PEER" />
+  </share-target>
+</shortcuts>
