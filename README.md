@@ -1,40 +1,26 @@
 # Orkestrate for Android
 
-Standalone Android companion for the Orkestrate mesh (`@orkestrate/agents`
-v0.2.0). Pair once with `agents pair`, then reach every peer from the
-phone: share sheet, selected text, quick tile, notifications, approvals.
+Native Android OS entry points (Share Sheet contacts, Select Text, Quick Settings Tile, Notification inline reply, and on-glass approvals) plus an optional, sandboxed on-device `fx` ACP peer (`phone`).
 
-App label everywhere: **Orkestrate**.
+## Node Console (v0.1.2)
+
+Single-screen live console with no chat UI. Computer status, on-device fx status with `Test fx` and `Stop`, access rows, and a live activity log. All runtime state flows through `RuntimeState`, owned by `AgentService`.
 
 ## Setup
 
-1. On your machine: `agents pair` prints a hub URL and a code.
-2. Open the app, enter both (or scan the QR), tap Pair.
-3. Enable screen access and notification access when prompted.
-4. Toggle surfaces: Direct Share, text actions, pocket approvals,
-   on-device fx.
+Install with `@orkestrate/phone` over ADB and open the pairing link from `agents pair` on your computer, or open **Settings -> Scan QR code** in the app.
 
-No storage permissions. No Shizuku. Tokens ride `Authorization: Bearer`
-headers only, never URLs or logs.
+## Build & Verify
 
-## OS surfaces
+```bash
+JAVA_HOME=$HOME/.local/share/mise/installs/java/21.0.2 \
+ANDROID_HOME=$HOME/.local/share/android-sdk \
+gradle :app:assembleDebug :app:testDebugUnitTest
+```
 
-- **Direct Share** — every mesh peer as a 1-tap Share Sheet contact.
-- **Text actions** — `ACTION_PROCESS_TEXT` with in-place replacement via
-  `EXTRA_PROCESS_TEXT`.
-- **Quick tile** — opens QuickSend from Quick Settings.
-- **Notifications** — live progress with Cancel, finished with inline
-  Reply (same `sessionId`) and Copy, `needs_input` opens approval.
-- **Approvals** — on-glass sheet completing only on a real tap.
+## Safety
 
-## Safety guarantees
-
-- Manifest declares no `WRITE_EXTERNAL_STORAGE`,
-  `READ_EXTERNAL_STORAGE`, `MANAGE_EXTERNAL_STORAGE`, no Shizuku.
-- `/mcp/android` exposes only `observe`, `act`, `apps`, `notifications`.
-  Zero `shell`, zero `exec`, zero `files.delete`.
-- `FxConfig` denies fx builtins `bash`, `write`, `edit`, `glob`, `grep`
-  and points the custom provider at the loopback LLM proxy with a
-  `bearer_token_env` reference. The real API key is never written into
-  `settings.json`.
-- Approvals complete only on a real user click/touch event.
+- Zero storage permissions (`READ/WRITE/MANAGE_EXTERNAL_STORAGE`) in `AndroidManifest.xml`.
+- Local phone MCP exposes only `observe`, `act`, `apps`, and `notifications` (no `shell`, `exec`, or file delete).
+- `fx` built-in `bash`, `write`, `edit`, `glob`, and `grep` tools are denied.
+- Approvals complete only on a real tap in `ApprovalActivity` (`exported="false"`).

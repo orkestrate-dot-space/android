@@ -1,134 +1,268 @@
 package space.orkestrate.android
 
 import android.content.Context
-import android.util.Log
+import org.json.JSONObject
 import java.io.File
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
+data class FxReply(
+  val ok: Boolean,
+  val text: String,
+  val sessionId: String? = null,
+)
+
 /**
- * Lazy-spawned on-device fx (`libfx.so acp --auto`) manager.
- *
- * - The process spawns only when first needed and only if [Store.onDeviceFx]
- *   is enabled. A 5-minute idle reaper kills it when unused.
- * - Writes `filesDir/.fx/settings.json`, `mcp.json`, `AGENTS.md` plus a CA
- *   bundle before spawn. The real API key is NEVER written to disk here:
- *   fx receives only the per-process loopback token via environment.
- * - The ACP bridge talks to [LocalMcpServer] over loopback.
+ * Manages the bundled `libfx.so` binary (`fx ask` for local queries and lazy
+ * `fx acp --auto` with a 5-minute idle reaper for inbound ACP turns).
  */
 class FxRuntime(
   private val ctx: Context,
   private val store: Store,
-  private val portOf: () -> Int,
-  private val tokenOf: () -> String,
+  private val mcp: LocalMcpServer,
 ) {
-  private val lock = Any()
-  private var proc: Process? = null
-  private var reaper: ScheduledFuture<*>? = null
-  private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
-    Thread(r, "fx-reaper").apply { isDaemon = true }
+  val homeDir = File(ctx.filesDir, "fxhome")
+  private val fxDir = File(homeDir, ".fx")
+  private val caBundle = File(ctx.cacheDir, "cacerts.pem")
+
+  @Volatile private var acpProc: Process? = null
+  @Volatile private var activeLocalProc: Process? = null
+  @Volatile private var lastAcpUseMs: Long = 0L
+
+  private fun fxBinary(): File = File(ctx.applicationInfo.nativeLibraryDir, "libfx.so")
+
+  fun prepareHome(): File {
+    mcp.start()
+    val baseUrl = store.apiBaseUrl.trimEnd('/')
+    val model = store.model
+    mcp.llmUpstreamBaseUrl = baseUrl
+
+    for (d in listOf(".fx/skills", ".agents/skills", ".claude/skills", ".codex/skills", ".config/opencode/skills")) {
+      try {
+        File(homeDir, d).mkdirs()
+      } catch (_: Exception) {}
+    }
+    fxDir.mkdirs()
+
+    val agentsUrl = if (store.connected) mcp.agentsMcpUrl else null
+    File(fxDir, "mcp.json").writeText(FxConfig.buildMcpJson(mcp.phoneMcpUrl, agentsUrl).toString(2))
+    File(fxDir, "settings.json").writeText(
+      FxConfig.buildSettings(model, mcp.llmUrl, FxConfig.reviewerFor(baseUrl, model)).toString(2)
+    )
+    File(fxDir, "AGENTS.md").writeText(
+      """
+      You are the on-device Android agent running inside Orkestrate.
+      Use `phone` MCP (`observe`, `act`, `apps`, `notifications`) to inspect and operate this phone.
+      Use `agents` MCP (`agents_list`, `agents_session`, `agents_send`, `agents_task`) when a task belongs on the user's computer.
+      Rules:
+      - Always call `observe` before tapping; never guess coordinates.
+      - Never ask for or expect shell/file-delete tools; they do not exist on this phone.
+      - Return a concise, factual answer.
+      """.trimIndent()
+    )
+    ensureCaBundle()
+    return homeDir
   }
 
-  @Volatile var lastUsedAt: Long = 0L
-    private set
+  private fun configureEnv(pb: ProcessBuilder) {
+    pb.directory(homeDir.apply { mkdirs() })
+    val env = pb.environment()
+    env["HOME"] = homeDir.absolutePath
+    env["TMPDIR"] = ctx.cacheDir.absolutePath
+    env["SSL_CERT_FILE"] = caBundle.absolutePath
+    env["SHELL"] = "/system/bin/sh"
+    env["PATH"] = "/system/bin:/system/xbin"
+    // Loopback token only; the real API key never enters fx's environment.
+    env["PHONE_AGENT_API_KEY"] = mcp.localToken
+  }
 
-  val running: Boolean get() = synchronized(lock) { proc?.let { isAlive(it) } == true }
+  fun askLocal(prompt: String, sessionId: String? = null, timeoutSec: Long = 120L): FxReply {
+    val bin = fxBinary()
+    if (!bin.exists()) return FxReply(false, "fx binary not found in nativeLibraryDir")
+    if (store.apiKey.isNullOrBlank()) return FxReply(false, "Add an API key in Settings to run fx on this phone.")
 
-  /** Ensure the bridge is up; spawns it lazily. Returns false when disabled. */
-  fun ensureRunning(): Boolean {
-    if (!store.onDeviceFx) return false
-    synchronized(lock) {
-      val p = proc
-      if (p != null && isAlive(p)) {
-        touchLocked()
-        return true
-      }
-      return try {
-        writeFxHome()
-        val fxBin = installFxBin()
-        val pb = ProcessBuilder(FxConfig.acpArgv(fxBin))
-          .redirectErrorStream(true)
-          .apply {
-            environment()["ORK_LOOPBACK_TOKEN"] = tokenOf()
-            environment()["ORK_LOOPBACK_PORT"] = portOf().toString()
+    prepareHome()
+    RuntimeState.setFxState("running", prompt.take(80))
+    val cmd = FxConfig.askArgv(bin.absolutePath, sessionId, prompt)
+    val pb = ProcessBuilder(cmd)
+    configureEnv(pb)
+
+    val proc = try {
+      pb.start()
+    } catch (e: Exception) {
+      RuntimeState.syncFromStore(store, clearRunning = true)
+      return FxReply(false, "Failed to start fx: ${e.message}")
+    }
+    activeLocalProc = proc
+    var outText = ""
+    try {
+      try { proc.outputStream.close() } catch (_: Exception) {}
+
+      val stdoutBuf = StringBuilder()
+      val stderrBuf = StringBuilder()
+      val tOut = Thread {
+        try { proc.inputStream.bufferedReader().forEachLine { stdoutBuf.append(it).append('\n') } } catch (_: Exception) {}
+      }.apply { isDaemon = true; start() }
+      val tErr = Thread {
+        try {
+          proc.errorStream.bufferedReader().forEachLine { line ->
+            if (line.isNotBlank()) {
+              stderrBuf.append(line).append('\n')
+              RuntimeState.log("fx", line, isError = true)
+            }
           }
-        proc = pb.start()
-        touchLocked()
-        Log.i("ork", "FxRuntime spawned ${proc.hashCode()}")
-        true
-      } catch (e: Exception) {
-        Log.e("ork", "FxRuntime spawn failed: ${e.message}")
-        false
+        } catch (_: Exception) {}
+      }.apply { isDaemon = true; start() }
+
+      val finished = try { proc.waitFor(timeoutSec, TimeUnit.SECONDS) } catch (_: Exception) { false }
+      if (!finished) {
+        try { proc.destroyForcibly() } catch (_: Exception) {}
+        return FxReply(false, "fx timed out after ${timeoutSec}s")
       }
+      try { tOut.join(1000) } catch (_: Exception) {}
+      try { tErr.join(1000) } catch (_: Exception) {}
+
+      val stdout = stdoutBuf.toString().trim()
+      val stderr = stderrBuf.toString().trim()
+      if (proc.exitValue() != 0) {
+        return FxReply(false, stderr.ifBlank { stdout }.ifBlank { "fx exited ${proc.exitValue()}" })
+      }
+      outText = stdout
+    } finally {
+      activeLocalProc = null
+      RuntimeState.syncFromStore(store, clearRunning = true)
+    }
+    val parsed = try { JSONObject(outText) } catch (_: Exception) { null }
+    val text = parsed?.optString("final_output", "")?.takeIf { it.isNotBlank() } ?: outText
+    val sid = parsed?.optString("session_id", "")?.takeIf { it.isNotBlank() }
+      ?: parsed?.optJSONObject("session")?.optString("id", "")?.takeIf { it.isNotBlank() }
+    return FxReply(true, text, sid)
+  }
+
+  @Synchronized
+  fun ensureAcpProcess(onLine: (String) -> Unit): Process? {
+    lastAcpUseMs = System.currentTimeMillis()
+    val cur = acpProc
+    if (cur != null && cur.isAlive) return cur
+
+    val bin = fxBinary()
+    if (!bin.exists()) return null
+    prepareHome()
+
+    val pb = ProcessBuilder(FxConfig.acpArgv(bin.absolutePath))
+    configureEnv(pb)
+    val proc = try {
+      pb.start()
+    } catch (_: Exception) {
+      return null
+    }
+    acpProc = proc
+    RuntimeState.log("fx", "fx acp started")
+    Thread {
+      try {
+        proc.inputStream.bufferedReader().forEachLine { line ->
+          if (line.isNotBlank()) {
+            val trimmed = line.trim()
+            if (trimmed.contains("\"result\"") || trimmed.contains("\"error\"")) {
+              RuntimeState.syncFromStore(store, clearRunning = true)
+            }
+            onLine(line)
+          }
+        }
+      } catch (_: Exception) {
+      } finally {
+        try {
+          val code = if (proc.isAlive) null else proc.exitValue()
+          if (code != null) RuntimeState.log("fx", "acp exited $code", isError = code != 0)
+        } catch (_: Exception) {}
+      }
+    }.apply { isDaemon = true; start() }
+    Thread {
+      try {
+        proc.errorStream.bufferedReader().forEachLine { line ->
+          if (line.isNotBlank()) RuntimeState.log("fx", line, isError = true)
+        }
+      } catch (_: Exception) {
+      } finally {
+        try {
+          val code = if (proc.isAlive) null else proc.exitValue()
+          if (code != null) RuntimeState.log("fx", "acp exited $code", isError = code != 0)
+        } catch (_: Exception) {}
+      }
+    }.apply { isDaemon = true; start() }
+    return proc
+  }
+
+  @Synchronized
+  fun reapIfIdle(idleMs: Long = 5 * 60 * 1000L) {
+    val cur = acpProc ?: return
+    if (cur.isAlive && System.currentTimeMillis() - lastAcpUseMs > idleMs) {
+      killAcp()
     }
   }
 
-  fun markUsed() = synchronized(lock) { touchLocked() }
-
-  fun stop() {
-    synchronized(lock) {
-      reaper?.cancel(false)
-      reaper = null
-      try { proc?.destroy() } catch (_: Exception) {}
-      proc = null
-    }
+  @Synchronized
+  fun killAcp() {
+    try { acpProc?.destroyForcibly() } catch (_: Exception) {}
+    acpProc = null
   }
 
-  private fun touchLocked() {
-    lastUsedAt = System.currentTimeMillis()
-    reaper?.cancel(false)
-    // 5-minute idle reaper.
-    reaper = scheduler.schedule({
-      synchronized(lock) {
-        if (System.currentTimeMillis() - lastUsedAt >= IDLE_MS) {
-          try { proc?.destroy() } catch (_: Exception) {}
-          proc = null
+  @Synchronized
+  fun stopAll() {
+    try { activeLocalProc?.destroyForcibly() } catch (_: Exception) {}
+    activeLocalProc = null
+    try { acpProc?.destroyForcibly() } catch (_: Exception) {}
+    acpProc = null
+    RuntimeState.log("fx", "Stopped fx")
+    RuntimeState.syncFromStore(store, clearRunning = true)
+  }
+
+  fun testFx(): FxReply {
+    val bin = fxBinary()
+    if (!bin.exists()) {
+      RuntimeState.log("fx", "test failed: binary missing", isError = true)
+      return FxReply(false, "fx binary not found in nativeLibraryDir")
+    }
+    val ver = try {
+      val proc = ProcessBuilder(listOf(bin.absolutePath, "--version"))
+        .redirectErrorStream(true)
+        .start()
+      val finished = try { proc.waitFor(10, TimeUnit.SECONDS) } catch (_: Exception) { false }
+      if (!finished) {
+        try { proc.destroyForcibly() } catch (_: Exception) {}
+        "unknown"
+      } else {
+        try { proc.inputStream.bufferedReader().readText().trim().ifBlank { "unknown" } } catch (_: Exception) { "unknown" }
+      }
+    } catch (e: Exception) {
+      RuntimeState.log("fx", "test failed: ${e.message}", isError = true)
+      return FxReply(false, "Failed to start fx: ${e.message}")
+    }
+    RuntimeState.log("fx", "test: fx $ver")
+    if (store.apiKey.isNullOrBlank()) {
+      return FxReply(true, "fx $ver ready. Add an API key in Settings to run turns.")
+    }
+    val t0 = System.currentTimeMillis()
+    val reply = askLocal("Reply with only: ok", timeoutSec = 45L)
+    val ms = System.currentTimeMillis() - t0
+    RuntimeState.log("fx", "Test fx (${ms}ms): ${reply.text.take(80)}", isError = !reply.ok)
+    return reply
+  }
+
+  private fun ensureCaBundle() {
+    try {
+      if (caBundle.exists() && caBundle.length() > 1024) return
+      val sysCerts = File("/system/etc/security/cacerts")
+      if (!sysCerts.isDirectory) return
+      caBundle.outputStream().buffered().use { out ->
+        sysCerts.listFiles()?.forEach { f ->
+          if (f.isFile) {
+            try {
+              out.write(f.readBytes())
+              out.write('\n'.code)
+            } catch (_: Exception) {}
+          }
         }
       }
-    }, IDLE_MS, TimeUnit.MILLISECONDS)
-  }
-
-  private fun isAlive(p: Process): Boolean = try {
-    p.exitValue()
-    false
-  } catch (_: IllegalThreadStateException) {
-    true
-  }
-
-  /** Copies libfx.so out of the APK into a private executable file. */
-  private fun installFxBin(): String {
-    val out = File(ctx.filesDir, "bin/fx")
-    if (!out.exists()) {
-      out.parentFile?.mkdirs()
-      val lib = File(ctx.applicationInfo.nativeLibraryDir, "libfx.so")
-      lib.copyTo(out, overwrite = true)
-      out.setExecutable(true, true)
-    }
-    return out.absolutePath
-  }
-
-  /** Writes `.fx/settings.json`, `mcp.json`, `AGENTS.md` and the CA bundle. */
-  private fun writeFxHome() {
-    val port = portOf()
-    val dir = File(ctx.filesDir, ".fx")
-    dir.mkdirs()
-    val model = store.agentModel.ifBlank { Store.DEFAULT_AGENT_MODEL }
-    val llmUrl = "http://127.0.0.1:$port/llm"
-    File(dir, "settings.json").writeText(
-      FxConfig.withPort(FxConfig.buildSettings(model, "http://127.0.0.1:PORT/llm"), port).toString(2),
-    )
-    File(dir, "mcp.json").writeText(FxConfig.buildMcpJson(port).toString(2))
-    File(dir, "AGENTS.md").writeText(FxConfig.buildAgentsMd(store.peerId ?: "android"))
-    // CA bundle placeholder: system trust is used on-device; the file keeps
-    // fx's TLS stack pointed at a known-good path when present.
-    val ca = File(dir, "ca-bundle.crt")
-    if (!ca.exists()) ca.writeText("")
-    // llmUrl is referenced by settings.json; keep the local for clarity.
-    Log.i("ork", "FxRuntime wrote .fx home for model=$model llm=$llmUrl")
-  }
-
-  companion object {
-    const val IDLE_MS = 5 * 60 * 1000L
+    } catch (_: Exception) {}
   }
 }

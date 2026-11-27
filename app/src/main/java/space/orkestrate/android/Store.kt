@@ -2,53 +2,112 @@ package space.orkestrate.android
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
 
-/** Pairing + identity + safety store. Tokens never leave prefs except as Bearer headers. */
-class Store(ctx: Context) {
-  private val p: SharedPreferences =
-    ctx.getSharedPreferences("orkestrate", Context.MODE_PRIVATE)
+data class AgentEntry(
+  val id: String,
+  val name: String,
+  val description: String = "",
+)
 
-  var hubUrl: String? get() = p.getString("hubUrl", null); set(v) = put("hubUrl", v)
-  var peerId: String? get() = p.getString("peerId", null); set(v) = put("peerId", v)
-  var token: String? get() = p.getString("token", null); set(v) = put("token", v)
+/**
+ * Private SharedPreferences store for Orkestrate.
+ * Never logs or exposes tokens.
+ */
+class Store {
+  private val prefs: SharedPreferences
 
-  var agentApiKey: String?
-    get() = p.getString("agentApiKey", null)
-    set(v) = put("agentApiKey", v)
+  constructor(ctx: Context) {
+    prefs = ctx.getSharedPreferences("orkestrate", Context.MODE_PRIVATE)
+  }
 
-  var agentBaseUrl: String
-    get() = p.getString("agentBaseUrl", DEFAULT_AGENT_BASE_URL) ?: DEFAULT_AGENT_BASE_URL
-    set(v) = put("agentBaseUrl", v)
+  // Test-only constructor (JVM unit tests have no Context).
+  constructor(prefs: SharedPreferences) {
+    this.prefs = prefs
+  }
 
-  var agentModel: String
-    get() = p.getString("agentModel", DEFAULT_AGENT_MODEL) ?: DEFAULT_AGENT_MODEL
-    set(v) = put("agentModel", v)
+  var deviceName: String
+    get() = prefs.getString("device_name", null)?.takeIf { it.isNotBlank() } ?: (Build.MODEL ?: "Android")
+    set(v) = prefs.edit().putString("device_name", v.trim()).apply()
 
-  var directShare: Boolean
-    get() = p.getBoolean("directShare", true)
-    set(v) = p.edit().putBoolean("directShare", v).apply()
+  var computerUrl: String?
+    get() = prefs.getString("computer_url", null)?.takeIf { it.isNotBlank() }
+    set(v) = prefs.edit().putString("computer_url", v?.trim()?.trimEnd('/')).apply()
 
-  var textActions: Boolean
-    get() = p.getBoolean("textActions", true)
-    set(v) = p.edit().putBoolean("textActions", v).apply()
+  var peerId: String?
+    get() = prefs.getString("peer_id", null)?.takeIf { it.isNotBlank() }
+    set(v) = prefs.edit().putString("peer_id", v?.trim()).apply()
 
-  var pocketApprovals: Boolean
-    get() = p.getBoolean("pocketApprovals", true)
-    set(v) = p.edit().putBoolean("pocketApprovals", v).apply()
+  var token: String?
+    get() = prefs.getString("token", null)?.takeIf { it.isNotBlank() }
+    set(v) = prefs.edit().putString("token", v?.trim()).apply()
+
+  val connected: Boolean
+    get() = !computerUrl.isNullOrBlank() && !token.isNullOrBlank()
+
+  var apiKey: String?
+    get() = prefs.getString("api_key", null)?.takeIf { it.isNotBlank() }
+    set(v) = prefs.edit().putString("api_key", v?.trim()).apply()
+
+  var apiBaseUrl: String
+    get() = prefs.getString("api_base_url", null)?.takeIf { it.isNotBlank() } ?: "https://openrouter.ai/api/v1"
+    set(v) = prefs.edit().putString("api_base_url", v.trim().trimEnd('/')).apply()
+
+  var model: String
+    get() = prefs.getString("model", null)?.takeIf { it.isNotBlank() } ?: "google/gemini-2.5-flash"
+    set(v) = prefs.edit().putString("model", v.trim()).apply()
 
   var onDeviceFx: Boolean
-    get() = p.getBoolean("onDeviceFx", false)
-    set(v) = p.edit().putBoolean("onDeviceFx", v).apply()
+    get() = prefs.getBoolean("on_device_fx", true)
+    set(v) = prefs.edit().putBoolean("on_device_fx", v).apply()
 
-  val paired: Boolean get() = !hubUrl.isNullOrBlank() && !peerId.isNullOrBlank() && !token.isNullOrBlank()
+  var directShare: Boolean
+    get() = prefs.getBoolean("direct_share", true)
+    set(v) = prefs.edit().putBoolean("direct_share", v).apply()
 
-  fun clearPairing() = p.edit().remove("hubUrl").remove("peerId").remove("token").apply()
+  var textActions: Boolean
+    get() = prefs.getBoolean("text_actions", true)
+    set(v) = prefs.edit().putBoolean("text_actions", v).apply()
 
-  private fun put(k: String, v: String?) =
-    p.edit().apply { if (v == null) remove(k) else putString(k, v) }.apply()
+  var cachedAgents: List<AgentEntry>
+    get() {
+      val raw = prefs.getString("cached_agents", null) ?: return emptyList()
+      return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+          val o = arr.optJSONObject(i) ?: return@mapNotNull null
+          val id = o.optString("id", "").trim()
+          if (id.isEmpty()) null else AgentEntry(
+            id = id,
+            name = o.optString("name", id).ifBlank { id },
+            description = o.optString("description", ""),
+          )
+        }
+      } catch (_: Exception) {
+        emptyList()
+      }
+    }
+    set(list) {
+      val arr = JSONArray()
+      for (a in list) {
+        arr.put(
+          JSONObject()
+            .put("id", a.id)
+            .put("name", a.name)
+            .put("description", a.description)
+        )
+      }
+      prefs.edit().putString("cached_agents", arr.toString()).apply()
+    }
 
-  companion object {
-    const val DEFAULT_AGENT_BASE_URL = "https://openrouter.ai/api/v1"
-    const val DEFAULT_AGENT_MODEL = "google/gemini-2.5-flash"
+  fun clearConnection() {
+    prefs.edit()
+      .remove("computer_url")
+      .remove("peer_id")
+      .remove("token")
+      .remove("cached_agents")
+      .apply()
   }
 }

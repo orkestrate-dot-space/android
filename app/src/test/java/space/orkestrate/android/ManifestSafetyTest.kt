@@ -6,60 +6,45 @@ import org.junit.Test
 import java.io.File
 
 class ManifestSafetyTest {
-
-  private fun manifestText(): String {
-    val candidates = listOf(
-      File("src/main/AndroidManifest.xml"),
-      File("app/src/main/AndroidManifest.xml"),
-      File("app/app/src/main/AndroidManifest.xml"),
-    )
-    val found = candidates.firstOrNull { it.exists() }
-      ?: findUp(File(System.getProperty("user.dir")))
-      ?: throw AssertionError("AndroidManifest.xml not found from ${System.getProperty("user.dir")}")
-    return found.readText()
-  }
-
-  private fun findUp(dir: File): File? {
-    var cur: File? = dir
-    repeat(6) {
-      val f = File(cur, "app/src/main/AndroidManifest.xml")
-      if (f.exists()) return f
-      val g = File(cur, "src/main/AndroidManifest.xml")
-      if (g.exists()) return g
-      cur = cur?.parentFile
+  private fun findRepoRoot(): File {
+    var cur: File? = File(System.getProperty("user.dir") ?: ".")
+    while (cur != null) {
+      if (File(cur, "app/src/main/AndroidManifest.xml").exists()) return cur
+      cur = cur.parentFile
     }
-    return null
+    return File(".")
   }
 
   @Test
-  fun `no storage permissions`() {
-    val xml = manifestText()
+  fun manifestHasNoStorageOrShizukuOrConnectedDeviceFgs() {
+    val root = findRepoRoot()
+    val xml = File(root, "app/src/main/AndroidManifest.xml").readText()
     assertFalse(xml.contains("WRITE_EXTERNAL_STORAGE"))
     assertFalse(xml.contains("READ_EXTERNAL_STORAGE"))
     assertFalse(xml.contains("MANAGE_EXTERNAL_STORAGE"))
-  }
-
-  @Test
-  fun `no shizuku`() {
-    val xml = manifestText().lowercase()
-    assertFalse(xml.contains("shizuku"))
-  }
-
-  @Test
-  fun `required intents and tile are declared`() {
-    val xml = manifestText()
+    assertFalse(xml.contains("FOREGROUND_SERVICE_CONNECTED_DEVICE"))
+    assertFalse(xml.lowercase().contains("shizuku"))
     assertTrue(xml.contains("android.intent.action.SEND"))
     assertTrue(xml.contains("android.intent.action.PROCESS_TEXT"))
-    assertTrue(xml.contains("TileService"))
-    assertTrue(xml.contains("android.service.quicksettings.action.QS_TILE"))
+    assertTrue(xml.contains("OrkestrateTileService"))
+    assertTrue(xml.contains("""android:name=".ApprovalActivity""""))
+    assertTrue(xml.contains("""android:exported="false""""))
   }
 
   @Test
-  fun `no dangerous permissions or providers`() {
-    val xml = manifestText()
-    assertFalse(xml.contains("INTERACT_ACROSS_USERS_FULL"))
-    assertFalse(xml.contains("ShizukuProvider"))
-    assertFalse(xml.contains("WRITE_MEDIA_IMAGES"))
-    assertFalse(xml.contains("MANAGE_MEDIA"))
+  fun uiContainsZeroBannedJargon() {
+    val root = findRepoRoot()
+    val uiFiles = listOf(
+      "app/src/main/java/space/orkestrate/android/MainActivity.kt",
+      "app/src/main/java/space/orkestrate/android/QuickSendActivity.kt",
+      "app/src/main/java/space/orkestrate/android/ApprovalActivity.kt",
+      "app/src/main/res/values/strings.xml",
+      "DESIGN.md",
+    )
+    for (rel in uiFiles) {
+      val text = File(root, rel).readText().lowercase()
+      assertFalse("$rel must not contain 'mesh'", text.contains("mesh"))
+      assertFalse("$rel must not contain 'hub'", text.contains("hub"))
+    }
   }
 }

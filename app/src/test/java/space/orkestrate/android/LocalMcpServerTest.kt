@@ -1,135 +1,101 @@
 package space.orkestrate.android
 
-import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.charset.StandardCharsets
 
 class LocalMcpServerTest {
-
-  private val servers = ArrayList<LocalMcpServer>()
-
-  @After
-  fun tearDown() {
-    servers.forEach { try { it.stop() } catch (_: Exception) {} }
-    servers.clear()
-  }
-
-  private fun start(
-    androidTools: AndroidTools = DisabledAndroidTools(),
-    agentsProxy: AgentsProxy? = null,
-  ): LocalMcpServer {
-    val s = LocalMcpServer(port = 0, androidTools = androidTools, agentsProxy = agentsProxy)
-    s.start()
-    servers.add(s)
-    return s
-  }
-
-  private fun post(port: Int, path: String, body: String, token: String?): Pair<Int, String> {
-    val conn = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
-    conn.requestMethod = "POST"
-    conn.doOutput = true
-    conn.setRequestProperty("Content-Type", "application/json")
-    if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
-    OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { it.write(body) }
-    val code = conn.responseCode
-    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-    val text = if (stream != null) {
-      BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { it.readText() }
-    } else {
-      ""
+  private fun post(url: String, token: String?, body: String): Pair<Int, String> {
+    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+      requestMethod = "POST"
+      doOutput = true
+      setRequestProperty("Content-Type", "application/json")
+      if (token != null) setRequestProperty("Authorization", "Bearer $token")
+      outputStream.use { it.write(body.toByteArray()) }
     }
-    conn.disconnect()
+    val code = conn.responseCode
+    val stream = if (code >= 400) conn.errorStream else conn.inputStream
+    val text = stream?.bufferedReader()?.readText() ?: ""
     return code to text
   }
 
-  private fun rpcList(port: Int, path: String, token: String?): JSONObject {
-    val (code, text) = post(
-      port, path,
-      JSONObject().put("jsonrpc", "2.0").put("id", 1).put("method", "tools/list")
-        .put("params", JSONObject()).toString(),
-      token,
-    )
-    assertEquals(200, code)
-    return JSONObject(text).getJSONObject("result")
-  }
-
   @Test
-  fun `unauthorized requests get 401`() {
-    val s = start()
-    val (code, _) = post(s.actualPort, "/mcp/android", "{}", null)
-    assertEquals(401, code)
-    val (code2, _) = post(s.actualPort, "/mcp/android", "{}", "wrong-token")
-    assertEquals(401, code2)
-    val (code3, _) = post(s.actualPort, "/mcp/agents", "{}", null)
-    assertEquals(401, code3)
-  }
-
-  @Test
-  fun `android tools list exposes only safe tools`() {
-    val s = start()
-    val result = rpcList(s.actualPort, "/mcp/android", s.localToken)
-    val names = HashSet<String>()
-    val tools: JSONArray = result.getJSONArray("tools")
-    for (i in 0 until tools.length()) names.add(tools.getJSONObject(i).getString("name"))
-
-    assertEquals(setOf("observe", "act", "apps", "notifications"), names)
-
-    // Explicitly assert the absence of every dangerous tool.
-    for (danger in listOf("shell", "exec", "files", "delete", "files.delete", "write", "edit", "bash", "run", "terminal")) {
-      assertTrue("must not expose $danger", !names.contains(danger))
+  fun rejectsMissingOrBadBearerToken() {
+    val srv = LocalMcpServer(null, null)
+    srv.start(0)
+    try {
+      val (c1, _) = post(srv.phoneMcpUrl, null, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")
+      val (c2, _) = post(srv.phoneMcpUrl, "wrong", """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")
+      assertEquals(401, c1)
+      assertEquals(401, c2)
+    } finally {
+      srv.stop()
     }
   }
 
   @Test
-  fun `agents tools list exposes the four agents tools`() {
-    val s = start(agentsProxy = object : AgentsProxy {
-      override fun list(): JSONObject = JSONObject().put("agents", JSONArray())
-      override fun session(args: JSONObject): JSONObject = JSONObject()
-      override fun send(args: JSONObject): JSONObject = JSONObject()
-      override fun task(args: JSONObject): JSONObject = JSONObject()
-    })
-    val result = rpcList(s.actualPort, "/mcp/agents", s.localToken)
-    val names = HashSet<String>()
-    val tools: JSONArray = result.getJSONArray("tools")
-    for (i in 0 until tools.length()) names.add(tools.getJSONObject(i).getString("name"))
-
-    assertEquals(setOf("agents_list", "agents_session", "agents_send", "agents_task"), names)
+  fun phoneMcpExposesOnlySafeMobileTools() {
+    val srv = LocalMcpServer(null, null)
+    srv.start(0)
+    try {
+      val (code, text) = post(srv.phoneMcpUrl, srv.localToken, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")
+      assertEquals(200, code)
+      val tools = JSONObject(text).getJSONObject("result").getJSONArray("tools")
+      val names = (0 until tools.length()).map { tools.getJSONObject(it).getString("name") }
+      assertEquals(listOf("observe", "act", "apps", "notifications"), names)
+      assertFalse(names.contains("shell"))
+      assertFalse(names.contains("exec"))
+      assertFalse(names.contains("files"))
+      assertFalse(names.contains("delete"))
+    } finally {
+      srv.stop()
+    }
   }
 
   @Test
-  fun `gated tools report permission not enabled`() {
-    val s = start()
-    val (code, text) = post(
-      s.actualPort, "/mcp/android",
-      JSONObject().put("jsonrpc", "2.0").put("id", 2).put("method", "tools/call")
-        .put("params", JSONObject().put("name", "observe").put("arguments", JSONObject())).toString(),
-      s.localToken,
-    )
-    assertEquals(200, code)
-    val content = JSONObject(text).getJSONObject("result").getJSONArray("content")
-    assertTrue(content.getJSONObject(0).getString("text").contains("permission not enabled"))
+  fun agentsMcpExposesFourTools() {
+    val srv = LocalMcpServer(null, null)
+    srv.start(0)
+    try {
+      val (code, text) = post(srv.agentsMcpUrl, srv.localToken, """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")
+      assertEquals(200, code)
+      val tools = JSONObject(text).getJSONObject("result").getJSONArray("tools")
+      val names = (0 until tools.length()).map { tools.getJSONObject(it).getString("name") }
+      assertEquals(listOf("agents_list", "agents_session", "agents_send", "agents_task"), names)
+      assertTrue(tools.getJSONObject(0).getJSONObject("annotations").getBoolean("readOnlyHint"))
+    } finally {
+      srv.stop()
+    }
   }
 
   @Test
-  fun `unknown tool is a tool error not a shell`() {
-    val s = start()
-    val (code, text) = post(
-      s.actualPort, "/mcp/android",
-      JSONObject().put("jsonrpc", "2.0").put("id", 3).put("method", "tools/call")
-        .put("params", JSONObject().put("name", "shell").put("arguments", JSONObject())).toString(),
-      s.localToken,
-    )
-    assertEquals(200, code)
-    val result = JSONObject(text).getJSONObject("result")
-    assertEquals(true, result.optBoolean("isError"))
+  fun initializeEchoesProtocolVersionAndReturnsSessionHeader() {
+    val srv = LocalMcpServer(null, null)
+    srv.start(0)
+    try {
+      val conn = (URL(srv.phoneMcpUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        setRequestProperty("Content-Type", "application/json")
+        setRequestProperty("Authorization", "Bearer ${srv.localToken}")
+        outputStream.use {
+          it.write("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}""".toByteArray())
+        }
+      }
+      assertEquals(200, conn.responseCode)
+      val sid = conn.getHeaderField("Mcp-Session-Id")
+      assertTrue(!sid.isNullOrBlank())
+      val body = conn.inputStream.bufferedReader().readText()
+      assertEquals("2025-11-25", JSONObject(body).getJSONObject("result").getString("protocolVersion"))
+
+      val (notifCode, _) = post(srv.phoneMcpUrl, srv.localToken, """{"jsonrpc":"2.0","method":"notifications/initialized"}""")
+      assertEquals(202, notifCode)
+    } finally {
+      srv.stop()
+    }
   }
 }

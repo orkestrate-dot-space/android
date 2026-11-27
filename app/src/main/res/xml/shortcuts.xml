@@ -11,7 +11,8 @@
       android:targetClass="space.orkestrate.android.QuickSendActivity" />
   </shortcut>
   <share-target android:targetClass="space.orkestrate.android.QuickSendActivity">
-    <data android:mimeType="text/plain" />
-    <category android:name="space.orkestrate.android.category.PEER" />
+    <data android:mimeType="text/*" />
+    <data android:mimeType="image/*" />
+    <category android:name="space.orkestrate.android.category.SHARE_AGENT" />
   </share-target>
 </shortcuts>
